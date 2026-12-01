@@ -73,6 +73,9 @@ public abstract class ApiTestBase {
         }
         when(gateway.lookup(anyString())).thenReturn(PaymentGateway.Payment.of(PaymentGateway.State.UNKNOWN, "TEST"));
         when(gateway.ready()).thenReturn(true);
+        // The stand-in is Toss-like unless a test says otherwise: its webhook needs no proof.
+        when(gateway.name()).thenReturn("toss");
+        when(gateway.genuine(any(), any(), any(), any())).thenReturn(true);
     }
 
     protected ResultActions call(String method, String path, String token, String json) throws Exception {

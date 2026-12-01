@@ -35,10 +35,13 @@ public class OrderController {
 
     private final OrderService orders;
     private final RateLimiter limiter;
+    private final PaymentGateway gateway;
+    private final tools.jackson.databind.json.JsonMapper json = tools.jackson.databind.json.JsonMapper.builder().build();
 
-    OrderController(OrderService orders, RateLimiter limiter) {
+    OrderController(OrderService orders, RateLimiter limiter, PaymentGateway gateway) {
         this.orders = orders;
         this.limiter = limiter;
+        this.gateway = gateway;
     }
 
     @PostMapping("/api/v1/orders/quote")
@@ -115,7 +118,9 @@ public class OrderController {
     Map<String, Object> confirm(@AuthenticationPrincipal Long userId, @RequestBody(required = false) Object body) {
         Fields fields = Fields.strict(body, "order_id", "pg_payment_key", "pg_order_id");
         Long orderId = fields.id("order_id");
-        String paymentKey = fields.text("pg_payment_key", 200, false);
+        // Paid in the browser (PortOne), the payment is named by pg_order_id and this key is not used.
+        String paymentKey = gateway.paidInBrowser() && !fields.has("pg_payment_key") ? null
+                : fields.text("pg_payment_key", 200, false);
         String pgOrderId = fields.text("pg_order_id", 64, false);
         fields.check();
         // Each call can hold a server thread on the payment company for up to 30 seconds.
@@ -132,10 +137,29 @@ public class OrderController {
      * from it is which order to ask the company about, with our own key.
      */
     @PostMapping("/api/v1/payments/webhook")
-    Map<String, Object> webhook(@RequestBody(required = false) Object body) {
+    Map<String, Object> webhook(@RequestBody(required = false) byte[] raw, jakarta.servlet.http.HttpServletRequest request) {
+        String text = raw == null ? "" : new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+        // The signature is over the bytes as sent, so it is checked before anything is read from them.
+        if (!gateway.genuine(text, request.getHeader("webhook-id"), request.getHeader("webhook-timestamp"),
+                request.getHeader("webhook-signature"))) {
+            throw ApiException.field("signature");
+        }
+        Object body;
+        try {
+            body = json.readValue(text, Object.class);
+        } catch (RuntimeException notJson) {
+            throw ApiException.invalid(ApiException.CHECK_INPUT);
+        }
         Fields fields = Fields.lenient(body);
-        Object orderId = fields.raw("data") instanceof Map<?, ?> data ? data.get("orderId") : null;
+        // Toss names our order "orderId"; PortOne names it "paymentId".
+        boolean browserPaid = gateway.paidInBrowser();
+        Object orderId = fields.raw("data") instanceof Map<?, ?> data ? data.get(browserPaid ? "paymentId" : "orderId") : null;
         if (!(orderId instanceof String pgOrderId) || pgOrderId.length() > 64) {
+            if (browserPaid) {
+                // A signed event about something that is not a payment (a billing key, say). Taken, so
+                // it is not sent again; there is nothing to do with it.
+                return Map.of("received", true);
+            }
             throw ApiException.field("data");
         }
         if (!orders.notified(pgOrderId)) {

@@ -1,5 +1,6 @@
 package club.yippee.api.account;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -15,6 +16,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import club.yippee.api.common.ApiException;
 import club.yippee.api.common.AppProperties;
+import club.yippee.api.common.Digests;
 import club.yippee.api.common.Fields;
 import club.yippee.api.common.RateLimiter;
 
@@ -159,12 +161,18 @@ public class AuthController {
         }
         // Each call makes us ask the provider with our own key.
         limiter.address(request, "social");
-        Fields fields = Fields.strict(body, "authorization_code", "redirect_uri", "state", "agreements");
-        String code = fields.text("authorization_code", 2000, false);
+        Fields fields = Fields.strict(body, "authorization_code", "redirect_uri", "state", "agreements", "signup_token");
+        // A ticket stands in for the provider's code: whoever holds it was already named by the provider.
+        boolean ticketed = fields.has("signup_token");
+        String ticket = ticketed ? fields.text("signup_token", 100, false) : null;
+        if (ticketed && (fields.has("authorization_code") || fields.has("redirect_uri") || fields.has("state"))) {
+            fields.reject("signup_token");
+        }
+        String code = ticketed ? null : fields.text("authorization_code", 2000, false);
         // Kakao and Google exchange a code only with the redirect address it was issued for; Naver wants its state.
         boolean naver = "naver".equals(provider);
-        String redirect = naver && !fields.has("redirect_uri") ? null : fields.text("redirect_uri", 500, false);
-        String state = naver || fields.has("state") ? fields.text("state", 500, false) : null;
+        String redirect = ticketed || naver && !fields.has("redirect_uri") ? null : fields.text("redirect_uri", 500, false);
+        String state = !ticketed && (naver || fields.has("state")) ? fields.text("state", 500, false) : null;
         // Consent counts only on the first visit, when the account is made. Not given in full, it is
         // as if left out: someone who already has an account is not turned away for it.
         String agreements = requiredAgreements.isEmpty() ? "{}" : null;
@@ -177,17 +185,50 @@ public class AuthController {
             }
         }
         fields.check();
-        SocialGateway.Identity who = social.identify(provider, code, redirect, state);
+        SocialGateway.Identity who;
+        if (ticketed) {
+            Ticket held = tickets.remove(provider + ":" + ticket);
+            if (held == null || held.until().isBefore(Instant.now())) {
+                throw ApiException.field("signup_token");
+            }
+            who = held.who();
+        } else {
+            who = social.identify(provider, code, redirect, state);
+        }
         Map<String, Object> result;
         try {
-            result = accounts.socialLogin(provider, who, agreements);
-        } catch (DataIntegrityViolationException | org.springframework.dao.ConcurrencyFailureException sameFirstVisitTwice) {
-            // Two first visits at once: the unique index (or the database, ending a deadlock) let one
-            // through, and this one now finds it.
-            result = accounts.socialLogin(provider, who, agreements);
+            try {
+                result = accounts.socialLogin(provider, who, agreements);
+            } catch (DataIntegrityViolationException | org.springframework.dao.ConcurrencyFailureException sameFirstVisitTwice) {
+                // Two first visits at once: the unique index (or the database, ending a deadlock) let one
+                // through, and this one now finds it.
+                result = accounts.socialLogin(provider, who, agreements);
+            }
+        } catch (ApiException refused) {
+            if (!"AGREEMENTS_REQUIRED".equals(refused.code)) {
+                throw refused;
+            }
+            // The provider's code is spent. The ticket lets the visitor agree and finish without going back there.
+            Instant now = Instant.now();
+            tickets.values().removeIf(old -> old.until().isBefore(now));
+            if (tickets.size() >= TICKET_LIMIT) {
+                throw refused;
+            }
+            String fresh = Digests.randomToken();
+            tickets.put(provider + ":" + fresh, new Ticket(who, now.plus(TICKET_LIFE)));
+            throw new ApiException(409, refused.code, refused.getMessage(), Map.of("signup_token", java.util.List.of(fresh)));
         }
         return ResponseEntity.status(Boolean.TRUE.equals(result.get("is_new_user")) ? 201 : 200).body(result);
     }
+
+    // shortcut: held in this server's memory, so a restart or a second server loses them and the visitor
+    // starts the provider sign-in over; move them to a table when the service runs on two servers.
+    private record Ticket(SocialGateway.Identity who, Instant until) {
+    }
+
+    private static final java.time.Duration TICKET_LIFE = java.time.Duration.ofMinutes(10);
+    private static final int TICKET_LIMIT = 10_000;
+    private final Map<String, Ticket> tickets = new java.util.concurrent.ConcurrentHashMap<>();
 
     @PostMapping("/token/refresh")
     Map<String, Object> refresh(@RequestBody(required = false) Object body) {

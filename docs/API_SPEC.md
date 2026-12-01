@@ -6,6 +6,9 @@
   소셜 로그인은 실제 카카오·네이버·구글에 붙여 확인한 것이 아니라 각 공급자 문서대로 만든 것입니다.
 - **그 뒤 2026-11-25에 더 바뀐 것**: 받는 PDF에 회원별 고유코드 인쇄(9.2, 9.3), 다운로드 응답에 `issuance_code` 추가와
   `file_name` 변경(9.2), 매출 집계(10.5), 발급 코드 조회(10.6). 9.3의 **적용 페이지·코드 유지 규칙은 협의 전의 기본값**입니다.
+- **2026-12-02에 바뀐 것**: 결제사를 포트원(V2)으로 바꿀 수 있게 됨(8.3, 8.4, 11.1). 지금 개발 서버는 아직 토스페이먼츠입니다.
+  주문 번호(`payment_session_token`)에서 밑줄이 빠졌습니다(`ord9f3c…`, 영문·숫자만).
+- **2026-11-29에 바뀐 것**: 소셜 로그인의 약관 동의 순서(3.10). 동의는 새 계정일 때만, 공급자 로그인 뒤에 받습니다.
 - **2026-11-27에 바뀐 것**: 부모 정보(`relation`, `age_group`, `profile_completed`) 추가와 닉네임 규칙 변경(4.1, 4.2),
   주문 내역·상세에 `created_at`, `paid_at`, `refunded_at`, `payment_method` 추가(8.5, 8.6), PDF 코드 위치를 왼쪽 아래로 변경(9.3),
   난이도 `normal` 추가(6.2, 10.1), 관리자의 비공개 포함 활동지 목록·상세·파일(10.1), 주문 내역의 `since` 필터(8.5).
@@ -359,10 +362,11 @@ Authorization: Bearer <access_token>
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
-| `authorization_code` | string | O | 공급자가 돌려준 `code`. 한 번만 쓸 수 있습니다 |
+| `authorization_code` | string | O (`signup_token`을 보낼 때는 X) | 공급자가 돌려준 `code`. 한 번만 쓸 수 있습니다 |
 | `redirect_uri` | string | 카카오·구글 O, 네이버 X | 인가 요청에 쓴 Redirect URI와 **똑같은 값**. 구글 팝업 방식이면 페이지의 origin |
 | `state` | string | 네이버 O, 그 외 X | 네이버 인가 요청에 쓴 `state` |
-| `agreements` | object | 첫 로그인 때 O | 회원가입(3.4)과 같은 동의 객체. 이미 계정이 있으면 없어도 됩니다 |
+| `agreements` | object | 새 계정일 때만 O | 회원가입(3.4)과 같은 동의 객체. 이미 계정이 있으면 보내지 않습니다 |
+| `signup_token` | string | X | 409 `AGREEMENTS_REQUIRED`가 준 가입 표. 이것을 보낼 때는 `agreements`만 함께 보냅니다(`authorization_code`, `redirect_uri`, `state`와 같이 보내면 400) |
 
 ```json
 {
@@ -378,7 +382,7 @@ Authorization: Bearer <access_token>
 | 201 | 계정이 방금 만들어짐(`is_new_user: true`) | 가입 후 화면(아이 등록 등) |
 | 200 | 기존 계정으로 로그인(`is_new_user: false`) | |
 | 400 | 공급자가 코드를 받아 주지 않음(만료, 이미 씀, `redirect_uri` 불일치) 또는 필드 오류(`details`) | 공급자 로그인부터 다시 |
-| 409 `AGREEMENTS_REQUIRED` | 새 계정인데 필수 약관 동의가 없음 | 약관 동의를 받고 **공급자 로그인부터 다시**(코드는 이미 쓰였습니다) |
+| 409 `AGREEMENTS_REQUIRED` | 새 계정인데 필수 약관 동의가 없음 | 약관 동의 화면을 띄우고, `details.signup_token[0]`과 `agreements`를 같은 주소로 다시 보냅니다. 공급자 로그인은 다시 하지 않습니다 |
 | 409 `EMAIL_REQUIRED` | 공급자가 쓸 수 있는 이메일을 주지 않음 | "이메일 제공에 동의해 주세요" 안내 후 다시 |
 | 409 `ALREADY_EXISTS` | 그 이메일로 가입한 계정이 있고, 공급자가 이메일을 보증하지 않음(네이버는 항상 해당) | "이메일과 비밀번호로 로그인" 안내 |
 | 403 `PERMISSION_DENIED` | 정지된 계정, 또는 소셜 로그인을 쓸 수 없는 계정 | `message` 표시 |
@@ -386,7 +390,14 @@ Authorization: Bearer <access_token>
 | 429 | 같은 IP에서 10분에 30번 초과 | |
 | 503 | 공급자 응답 지연이나 서버 설정 문제 | 잠시 후 다시(공급자 로그인부터) |
 
-- `AGREEMENTS_REQUIRED`를 피하려면 소셜 버튼을 누르기 전에 약관 동의를 받아 두고 항상 `agreements`를 보냅니다.
+- **약관 동의는 새 계정일 때만 받습니다.** 소셜 버튼을 누르면 동의 화면 없이 바로 공급자로 보내고, 돌아온 `code`를 `agreements` 없이
+  넘깁니다. 이미 가입한 사람은 200으로 바로 로그인됩니다. 409 `AGREEMENTS_REQUIRED`가 오면 그때 한 번 동의를 받아
+  `{"signup_token": "...", "agreements": {...}}`로 마칩니다(201).
+- 가입 표는 10분 동안, 한 번만, 받은 공급자의 주소에서만 쓸 수 있습니다. 만료됐거나 이미 썼으면 400(`details.signup_token`)이고,
+  이때는 공급자 로그인부터 다시 합니다. 표가 오지 않은 409도 같습니다.
+- **다른 계정으로 로그인**: 인가 요청에 아무것도 붙이지 않으면 공급자는 브라우저에 로그인돼 있는 계정으로 곧바로 돌려보냅니다.
+  계정을 고르게 하려면 인가 주소에 구글은 `prompt=select_account`, 카카오는 `prompt=select_account`(또는 `prompt=login`),
+  네이버는 `auth_type=reauthenticate`를 붙입니다. 서버는 이 값에 관여하지 않습니다.
 - 이메일을 공급자가 보증하는 경우(카카오의 인증된 이메일, 구글의 gmail.com·구글 운영 도메인)에는 같은 이메일로 이미
   가입한 계정에 자동으로 연결되어 200이 옵니다.
 - 계정의 `name`이 비어 있으면 공급자가 준 이름(구글 `name`, 카카오 프로필 닉네임, 네이버 `name`)으로 채웁니다. 이미 있는
@@ -693,11 +704,11 @@ PDF는 첨부 파일로 내려오고 브라우저에 보관되지 않습니다. 
 응답 `201`:
 
 ```json
-{ "order_id": 31, "status": "pending", "amount": 2600, "payment_session_token": "ord_9f3c2a7b1e5d4c80" }
+{ "order_id": 31, "status": "pending", "amount": 2600, "payment_session_token": "ord9f3c2a7b1e5d4c809f3c2a7b1e5d4c80" }
 ```
 
 - `amount`는 서버가 저장된 가격으로 계산한 금액입니다. 요청으로 금액을 보낼 수 없습니다.
-- `payment_session_token`이 **결제창에 넘길 주문 번호(`orderId`)** 입니다.
+- `payment_session_token`이 **결제창에 넘길 주문 번호**입니다(토스는 `orderId`, 포트원은 `paymentId`). 영문과 숫자 35자입니다.
 - 합계가 0원이면 결제 없이 바로 `status: "paid"`, `payment_session_token: null`이고 받을 수 있게 됩니다.
 - 새 주문을 만들면, 같은 사용자의 아직 결제를 시작하지 않은 이전 주문은 자동으로 `cancelled`가 됩니다.
 
@@ -712,19 +723,22 @@ PDF는 첨부 파일로 내려오고 브라우저에 보관되지 않습니다. 
 
 ### 8.3 결제 승인 `v1.5 #49`
 
-`POST /payments/confirm` — 결제창에서 인증이 끝난 뒤 호출합니다. **인증 후 10분 안에** 불러야 합니다.
+`POST /payments/confirm` — 결제창이 끝난 뒤 호출합니다. 토스는 **인증 후 10분 안에** 불러야 합니다(이 호출이 돈을 받습니다).
+포트원은 결제창에서 이미 돈이 빠져나간 뒤이고, 이 호출은 서버가 그 결제를 확인해 구매를 인정하는 단계입니다.
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `order_id` | number | O | 주문 생성 응답의 `order_id` |
-| `pg_payment_key` | string | O | 결제창이 돌려준 `paymentKey` |
-| `pg_order_id` | string | O | 결제창이 돌려준 `orderId`(= `payment_session_token`) |
+| `pg_payment_key` | string | 토스 O, 포트원 X | 토스 결제창이 돌려준 `paymentKey`. 포트원에서는 보내지 않아도 되고, 보내도 쓰지 않습니다 |
+| `pg_order_id` | string | O | 결제창에 넘겼던 주문 번호(= `payment_session_token`) |
 
 ```json
 { "order_id": 31, "status": "paid", "paid_amount": 2600 }
 ```
 
-금액은 보내지 않습니다. 서버가 주문의 금액으로 결제사에 승인을 요청하고, 결제사가 알려 준 금액이 주문과 같을 때만 완료 처리합니다.
+금액은 보내지 않습니다. 서버가 결제사에 직접 확인하고, 결제사가 알려 준 금액이 주문과 같을 때만 완료 처리합니다.
+포트원에서는 금액이 다르거나, 원화가 아니거나, 테스트 채널로 결제된 건은 구매로 인정하지 않고 주문을 `review`로 둡니다
+(개발 서버는 테스트 채널 결제를 받도록 설정할 수 있습니다).
 
 | 응답 | 뜻 | 프론트가 할 일 |
 |---|---|---|
@@ -737,8 +751,12 @@ PDF는 첨부 파일로 내려오고 브라우저에 보관되지 않습니다. 
 
 ### 8.4 결제 웹훅 `v1.5 #50`
 
-`POST /payments/webhook` — 토스페이먼츠가 서버로 보내는 알림입니다. **프론트는 호출하지 않습니다.**
-본문은 토스페이먼츠의 형식(`eventType`, `createdAt`, `data.orderId`)이고, 서버는 본문을 믿지 않고 결제사에 직접 다시 조회합니다.
+`POST /payments/webhook` — 결제사가 서버로 보내는 알림입니다. **프론트는 호출하지 않습니다.**
+서버는 본문을 믿지 않고 결제사에 직접 다시 조회합니다.
+
+- 토스페이먼츠: 본문은 `eventType`, `createdAt`, `data.orderId`.
+- 포트원(V2, 웹훅 버전 2024-04-25): 본문은 `type`, `timestamp`, `data.paymentId`. `webhook-id`, `webhook-timestamp`,
+  `webhook-signature` 헤더의 서명이 서버의 웹훅 시크릿과 맞아야 하고(5분 이내), 아니면 400입니다. 결제와 무관한 알림은 200으로 받고 넘깁니다.
 
 ### 8.5 결제 내역 `v1.5 #51`
 
@@ -785,7 +803,7 @@ PDF는 첨부 파일로 내려오고 브라우저에 보관되지 않습니다. 
 - `paid_at`: 결제가 승인된 시각. 결제 전·취소·실패 주문은 `null`. 무료(0원) 주문은 만든 순간 완료되므로 `created_at`과 거의 같습니다.
   환불된 주문도 `paid_at`은 그대로 남습니다.
 - `refunded_at`: 환불이 확정된 시각. 환불되지 않았으면 `null`.
-- `payment_method`: `free`(0원 주문) | `toss`(토스페이먼츠로 결제) | `null`(아직 결제되지 않음). 카드·간편결제 같은 세부 수단은
+- `payment_method`: `free`(0원 주문) | `toss` 또는 `portone`(서버가 쓰는 결제사) | `null`(아직 결제되지 않음). 카드·간편결제 같은 세부 수단은
   서버가 저장하지 않습니다. 영수증(8.7)에서 볼 수 있습니다.
 
 - `items`의 `title`과 `price`는 **구매한 날의** 값입니다.
@@ -1002,7 +1020,7 @@ PDF는 첨부 파일로 내려오고 브라우저에 보관되지 않습니다. 
 ```json
 {
   "order_id": 31, "user_id": 12, "status": "paid", "amount": 2600,
-  "pg_order_id": "ord_9f3c2a7b1e5d4c80",
+  "pg_order_id": "ord9f3c2a7b1e5d4c809f3c2a7b1e5d4c80",
   "confirm_started_at": "2026-11-24T08:40:11.120Z",
   "created_at": "2026-11-24T08:39:58.004Z"
 }
@@ -1145,6 +1163,19 @@ PDF는 첨부 파일로 내려오고 브라우저에 보관되지 않습니다. 
 5. 200이면 완료. 503이면 같은 요청을 다시 보내거나 `GET /orders/{order_id}`로 상태를 확인합니다.
 
 무료 활동지만 담긴 주문은 2번에서 바로 `paid`가 되고 3~5번이 없습니다.
+
+### 11.1-2 결제 (포트원 V2 결제창)
+
+서버가 포트원으로 설정돼 있을 때의 순서입니다. 1, 2번은 위와 같습니다.
+
+3. `PortOne.requestPayment`를 부릅니다. `paymentId`에 `payment_session_token`, `totalAmount`에 응답의 `amount`,
+   `currency`에 `KRW`, `storeId`와 `channelKey`에 포트원 콘솔의 값을 넣습니다. `paymentId`를 프론트가 새로 만들면 안 됩니다.
+4. 결제창이 끝나면(리디렉션 방식이면 돌아온 주소에서) `POST /payments/confirm`에 `order_id`와 `pg_order_id`(= `paymentId`)를 보냅니다.
+   결제창이 오류(`code`)를 돌려준 경우에는 부르지 않습니다.
+5. 200이면 완료. 503이면 같은 요청을 다시 보내거나 `GET /orders/{order_id}`로 상태를 확인합니다. 409는 결제가 확인되지 않았거나
+   사람이 확인해야 하는 결제(`review`)입니다.
+
+구매자가 결제 후 창을 닫아 4번이 불리지 않아도, 포트원 웹훅으로 서버가 결제를 확인해 구매를 인정합니다.
 
 ### 11.2 다운로드
 

@@ -68,6 +68,13 @@ app:
   files-root: ${ACTIVITY_PRIVATE_ROOT:private_uploads}
   toss-secret-key: ${TOSS_SECRET_KEY:}
   toss-base-url: ${TOSS_BASE_URL:https://api.tosspayments.com}
+  # toss or portone. With portone both secrets below are needed before a paid order can start.
+  payment-provider: ${PAYMENT_PROVIDER:toss}
+  portone-api-secret: ${PORTONE_API_SECRET:}
+  portone-base-url: ${PORTONE_BASE_URL:https://api.portone.io}
+  portone-webhook-secret: ${PORTONE_WEBHOOK_SECRET:}
+  # true only where no real money is meant to move: a payment on a test channel then counts as paid.
+  portone-allow-test-channel: ${PORTONE_ALLOW_TEST_CHANNEL:false}
   # Comma-separated emails of the accounts that may register activities and set prices.
   admin-emails: ${ADMIN_EMAILS:}
   # Comma-separated keys that must be true in the signup "agreements" object, e.g. terms,privacy.
