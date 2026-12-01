@@ -28,6 +28,7 @@ import club.yippee.api.common.AppProperties;
  * headers and status words. The secret key and the request headers are never logged.
  */
 @Component
+@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "app.payment-provider", havingValue = "toss", matchIfMissing = true)
 public class TossGateway implements PaymentGateway {
 
     private static final Logger log = LoggerFactory.getLogger(TossGateway.class);

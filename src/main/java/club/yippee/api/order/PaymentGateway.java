@@ -39,4 +39,26 @@ public interface PaymentGateway {
 
     /** Asks what became of the payment for one of our orders. */
     Payment lookup(String orderId);
+
+    /**
+     * True when the company takes the money in the buyer's browser, before this server hears of it.
+     * Then a payment is known by our order number alone, never by a key the browser sends, and an
+     * order we closed may still have been paid.
+     */
+    default boolean paidInBrowser() {
+        return false;
+    }
+
+    /** The word an order's "payment_method" shows for a payment made through this company. */
+    default String name() {
+        return "toss";
+    }
+
+    /**
+     * Whether a webhook really came from the company: the raw body and the three Standard Webhooks
+     * headers. A company whose webhook is only a hint to look the order up needs no proof.
+     */
+    default boolean genuine(String body, String id, String timestamp, String signatures) {
+        return true;
+    }
 }

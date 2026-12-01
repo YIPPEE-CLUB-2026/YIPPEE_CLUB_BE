@@ -1,6 +1,7 @@
 package club.yippee.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -125,7 +126,7 @@ class OrderApiTest extends ApiTestBase {
         long second = activity("두 번째", 990, true);
         post("/api/v1/cart/items", buyer.access(), "{\"activity_id\":" + sheet + "}").andExpect(status().isCreated());
         String[] order = pending(buyer, sheet, second);
-        assertThat(order[1]).startsWith("ord_").hasSizeBetween(6, 64);
+        assertThat(order[1]).startsWith("ord").hasSizeBetween(6, 64);
         when(gateway.confirm("pk_1", order[1], 2890)).thenReturn(done(2890));
 
         confirm(buyer, order, "pk_1").andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(3))
@@ -711,6 +712,99 @@ class OrderApiTest extends ApiTestBase {
         expectError(post(ORDERS, null, "{\"activity_ids\":[1],\"agreed_to_payment\":true}"), 401, "AUTHENTICATION_REQUIRED");
         expectError(get(ORDERS + "?sort=x", buyer.access()), 400, "VALIDATION_ERROR");
         expectError(get(ORDERS + "/999999", buyer.access()), 404, "NOT_FOUND");
+    }
+
+    // --- a payment company that takes the money in the buyer's browser (PortOne) ---
+
+    private void paidInTheBrowser() {
+        when(gateway.paidInBrowser()).thenReturn(true);
+        when(gateway.name()).thenReturn("portone");
+    }
+
+    @Test
+    void aBrowserPaidPaymentIsNamedByOurOrderNumberWhateverTheBrowserSends() throws Exception {
+        paidInTheBrowser();
+        String[] order = pending(buyer, sheet);
+        // KPN takes letters and digits only in a payment's number.
+        assertThat(order[1]).matches("[A-Za-z0-9]{6,40}");
+        when(gateway.confirm(eq(order[1]), eq(order[1]), anyLong())).thenReturn(new Payment(State.DONE, 1900, order[1], null, "PAID"));
+        // A key pointing at somebody else's payment is not kept: a refund of this order could return that one.
+        confirm(buyer, order, "someone-elses-payment").andExpect(status().isOk());
+        assertThat(jdbc.sql("select pg_payment_key from orders where id = ?").param(Long.valueOf(order[0]))
+                .query(String.class).single()).isEqualTo(order[1]);
+        get(ORDERS + "/" + order[0], buyer.access()).andExpect(jsonPath("$.payment_method").value("portone"));
+
+        // And no key at all is needed.
+        String[] next = pending(other, sheet);
+        when(gateway.confirm(eq(next[1]), eq(next[1]), anyLong())).thenReturn(new Payment(State.DONE, 1900, next[1], null, "PAID"));
+        post(CONFIRM, other.access(), q("{'order_id':%s,'pg_order_id':'%s'}".formatted(next[0], next[1])))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.paid_amount").value(1900));
+    }
+
+    @Test
+    void aBrowserPaidPaymentSmallerThanTheOrderOrOnATestChannelGrantsNothing() throws Exception {
+        paidInTheBrowser();
+        // The browser chose the amount: 100 won paid for a 1,900 won order.
+        String[] cheap = pending(buyer, sheet);
+        when(gateway.confirm(anyString(), eq(cheap[1]), anyLong())).thenReturn(new Payment(State.DONE, 100, cheap[1], null, "PAID"));
+        expectError(confirm(buyer, cheap, cheap[1]), 409, "INVALID_STATE");
+        assertThat(orderStatus(cheap)).isEqualTo("review");
+        // Paid, says the company, but in a way a person must look at (a test channel, another currency).
+        String[] unreal = pending(other, sheet);
+        when(gateway.confirm(anyString(), eq(unreal[1]), anyLong())).thenReturn(Payment.of(State.REVIEW, "TEST_CHANNEL"));
+        expectError(confirm(other, unreal, unreal[1]), 409, "INVALID_STATE");
+        assertThat(orderStatus(unreal)).isEqualTo("review");
+        assertThat(entitlements(buyer) + entitlements(other)).isZero();
+        // Neither buyer is stuck behind the order.
+        pending(other, sheet);
+    }
+
+    @Test
+    void aBrowserPaidWebhookMustBeSignedAndAlsoFindsMoneyTakenForAClosedOrder() throws Exception {
+        paidInTheBrowser();
+        String[] order = pending(buyer, sheet);
+        String event = q("{'type':'Transaction.Paid','data':{'paymentId':'%s','storeId':'store-1'}}".formatted(order[1]));
+        // Not signed by the company: nothing is asked.
+        when(gateway.genuine(any(), any(), any(), any())).thenReturn(false);
+        expectError(post(WEBHOOK, null, event), 400, "VALIDATION_ERROR");
+        verify(gateway, never()).lookup(anyString());
+
+        // The buyer paid in the window and closed the page: our confirm was never called.
+        when(gateway.genuine(any(), any(), any(), any())).thenReturn(true);
+        when(gateway.lookup(order[1])).thenReturn(new Payment(State.DONE, 1900, order[1], null, "PAID"));
+        post(WEBHOOK, null, event).andExpect(status().isOk()).andExpect(jsonPath("$.received").value(true));
+        assertThat(orderStatus(order)).isEqualTo("paid");
+        assertThat(entitlements(buyer)).isEqualTo(1);
+
+        // An order closed before anyone confirmed it can still have been paid in its window. It is asked about.
+        String[] closed = pending(other, sheet);
+        jdbc.sql("update orders set status = 'cancelled' where id = ?").param(Long.valueOf(closed[0])).update();
+        when(gateway.lookup(closed[1])).thenReturn(new Payment(State.DONE, 1900, closed[1], null, "PAID"));
+        post(WEBHOOK, null, q("{'type':'Transaction.Paid','data':{'paymentId':'%s'}}".formatted(closed[1]))).andExpect(status().isOk());
+        verify(gateway).lookup(closed[1]);
+        // Nothing is granted, and it joins the list a person works through, refundable from our admin.
+        assertThat(orderStatus(closed)).isEqualTo("review");
+        assertThat(entitlements(other)).isZero();
+        assertThat(jdbc.sql("select pg_payment_key from orders where id = ?").param(Long.valueOf(closed[0]))
+                .query(String.class).single()).isEqualTo(closed[1]);
+
+        // A window opened and never paid does not hold its order for ever.
+        String[] idle = pending(other, sheet);
+        when(gateway.confirm(anyString(), eq(idle[1]), anyLong())).thenReturn(Payment.of(State.PENDING, "READY"));
+        when(gateway.lookup(idle[1])).thenReturn(Payment.of(State.PENDING, "READY"));
+        expectError(confirm(other, idle, idle[1]), 503, "SERVICE_UNAVAILABLE");
+        jdbc.sql("update orders set confirm_started_at = ? where id = ?")
+                .params(utc(Instant.now().minusSeconds(600)), Long.valueOf(idle[0])).update();
+        orderService.settleUnknown();
+        assertThat(orderStatus(idle)).isEqualTo("pending");
+        jdbc.sql("update orders set confirm_started_at = ? where id = ?")
+                .params(utc(Instant.now().minusSeconds(2 * 3600)), Long.valueOf(idle[0])).update();
+        orderService.settleUnknown();
+        assertThat(orderStatus(idle)).isEqualTo("payment_failed");
+
+        // Events about other things (a billing key) are taken and left alone, not sent again forever.
+        post(WEBHOOK, null, q("{'type':'BillingKey.Issued','data':{'billingKey':'bk-1'}}")).andExpect(status().isOk());
+        expectError(post(WEBHOOK, null, "not json"), 400, "VALIDATION_ERROR");
     }
 
     // The webhook is open to anyone who knows an order's number, and each call costs a question to

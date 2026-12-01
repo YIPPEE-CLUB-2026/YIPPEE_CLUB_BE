@@ -89,6 +89,10 @@ SWAGGER_ENABLED=false
 # PASSWORD_RESET_FRONTEND_URL is the https address of the frontend's reset page; without it the reset mail answers 500.
 PASSWORD_RESET_FRONTEND_URL=
 TOSS_SECRET_KEY=
+PAYMENT_PROVIDER=toss
+PORTONE_API_SECRET=
+PORTONE_WEBHOOK_SECRET=
+PORTONE_ALLOW_TEST_CHANNEL=false
 ADMIN_EMAILS=
 REQUIRED_AGREEMENTS=
 # Mail through Gmail, as the Django server did: the Gmail address goes in EMAIL_HOST_USER and

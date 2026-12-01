@@ -8,7 +8,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties("app")
 public record AppProperties(String secret, String fromEmail, String passwordResetFrontendUrl,
                             List<String> corsAllowedOrigins, String filesRoot, String tossSecretKey,
-                            String tossBaseUrl, List<String> adminEmails, List<String> requiredAgreements,
+                            String tossBaseUrl, String paymentProvider, String portoneApiSecret,
+                            String portoneBaseUrl, String portoneWebhookSecret, boolean portoneAllowTestChannel,
+                            List<String> adminEmails, List<String> requiredAgreements,
                             Auth auth, java.util.Map<String, Social> social) {
 
     public AppProperties {
@@ -25,6 +27,13 @@ public record AppProperties(String secret, String fromEmail, String passwordRese
             throw new IllegalStateException("SECRET_KEY must be at least 32 bytes long.");
         }
         corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : corsAllowedOrigins;
+        // Which payment company this server uses. One at a time: the frontend opens that company's window.
+        paymentProvider = paymentProvider == null ? "toss" : paymentProvider.strip().toLowerCase(java.util.Locale.ROOT);
+        if (!paymentProvider.equals("toss") && !paymentProvider.equals("portone")) {
+            throw new IllegalStateException("PAYMENT_PROVIDER must be toss or portone.");
+        }
+        portoneApiSecret = portoneApiSecret == null ? "" : portoneApiSecret.strip();
+        portoneWebhookSecret = portoneWebhookSecret == null ? "" : portoneWebhookSecret.strip();
         tossSecretKey = tossSecretKey == null ? "" : tossSecretKey;
         // The order lookup that settles webhooks works only with a secret ("sk") key.
         if (!tossSecretKey.isEmpty() && !tossSecretKey.startsWith("test_sk") && !tossSecretKey.startsWith("live_sk")) {

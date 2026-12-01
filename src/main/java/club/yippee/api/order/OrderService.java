@@ -134,7 +134,8 @@ public class OrderService {
     public Map<String, Object> create(Long userId, List<Long> activityIds, List<Long> rentalIds,
                                       boolean agreedToRefundNotice) {
         lockLiveUser(userId);
-        Order order = new Order(userId, "ord_" + Digests.randomHex(16));
+        // Letters and digits only: one of the card companies behind PortOne takes nothing else.
+        Order order = new Order(userId, "ord" + Digests.randomHex(16));
         for (Long id : activityIds) {
             Activity activity = activities.findPublic(id).orElseThrow(() -> ApiException.field("activity_ids"));
             String plan = rentalIds.contains(id) ? RENTAL : PERMANENT;
@@ -185,7 +186,8 @@ public class OrderService {
         requireGateway();
         Order order = transaction.execute(status -> begin(userId, orderId, paymentKey, pgOrderId));
         if (order.status.equals(Order.PENDING)) {
-            Payment payment = gateway.confirm(paymentKey, order.pgOrderId, order.amount);
+            // The key begin() kept, which is our own order number when the money is taken in the browser.
+            Payment payment = gateway.confirm(order.pgPaymentKey, order.pgOrderId, order.amount);
             order = transaction.execute(status -> settle(orderId, payment));
         }
         if (order.status.equals(Order.PAID)) {
@@ -226,10 +228,16 @@ public class OrderService {
         if (!order.pgOrderId.equals(pgOrderId)) {
             throw ApiException.field("pg_order_id");
         }
-        if (order.pgPaymentKey != null && !order.pgPaymentKey.equals(paymentKey)) {
+        // Paid in the browser: the payment is the one that carries our order number. A key from the
+        // browser could name somebody else's payment, and a refund of this order would then return that one.
+        String key = gateway.paidInBrowser() ? order.pgOrderId : paymentKey;
+        if (key == null) {
+            throw ApiException.field("pg_payment_key");
+        }
+        if (order.pgPaymentKey != null && !order.pgPaymentKey.equals(key)) {
             throw new ApiException(409, "INVALID_STATE", "다른 결제가 진행 중입니다.");
         }
-        order.pgPaymentKey = paymentKey;
+        order.pgPaymentKey = key;
         if (order.confirmStartedAt == null) {
             order.confirmStartedAt = Instant.now();
         }
@@ -250,6 +258,14 @@ public class OrderService {
                     if (!order.status.equals(Order.PAID)) {
                         // Money was taken for an order we had already closed. Nothing is granted; a person must refund it.
                         log.error("payment_done_for_closed_order order={} status={}", order.id, order.status);
+                        if (gateway.paidInBrowser() && (order.status.equals(Order.CANCELLED) || order.status.equals(Order.FAILED))) {
+                            // Paid in its window after we closed it. It joins the list a person works
+                            // through, with its key, so the money can be returned from our own admin.
+                            order.status = Order.REVIEW;
+                            if (order.pgPaymentKey == null) {
+                                order.pgPaymentKey = payment.paymentKey();
+                            }
+                        }
                     }
                     break;
                 }
@@ -293,7 +309,15 @@ public class OrderService {
                             + " where order_id = ? and status = 'requested'").params(utc(Instant.now()), order.id).update();
                 }
             }
-            case REVIEW -> log.error("payment_needs_review order={} code={}", order.id, payment.code());
+            case REVIEW -> {
+                // Paid in a way that cannot be taken as our money (a test channel, another currency, a
+                // partial refund). Nothing is granted. An order still open leaves the payment flow so the
+                // buyer is not blocked, and waits for a person, as with a wrong amount.
+                log.error("payment_needs_review order={} code={}", order.id, payment.code());
+                if (order.status.equals(Order.PENDING)) {
+                    order.status = Order.REVIEW;
+                }
+            }
             default -> {
                 // PENDING or UNKNOWN: nothing is known yet, so nothing changes.
             }
@@ -359,9 +383,10 @@ public class OrderService {
         }
         boolean open = List.of(Order.PENDING, Order.PAID, Order.REVIEW).contains(order.status);
         if (capped) {
-            if (!open && order.confirmStartedAt == null) {
+            if (!open && order.confirmStartedAt == null && !gateway.paidInBrowser()) {
                 // Closed before anyone tried to pay it: there is no payment to ask about, and old
-                // order numbers must not be a way to make us ask.
+                // order numbers must not be a way to make us ask. (Paid in the browser, its window
+                // may still have taken money, and the webhook is signed: then it is asked about.)
                 return true;
             }
             try {
@@ -382,6 +407,9 @@ public class OrderService {
             if (payment.state() == PaymentGateway.State.DONE) {
                 // Money was taken for an order we had already closed. Nothing is granted; a person must refund it.
                 log.error("payment_done_for_closed_order order={}", order.id);
+                if (gateway.paidInBrowser()) {
+                    transaction.execute(status -> settle(order.id, payment));
+                }
             }
             return true;
         }
@@ -409,6 +437,9 @@ public class OrderService {
         transaction.executeWithoutResult(status -> orders.cancelAbandoned(now.minus(1, ChronoUnit.DAYS)));
     }
 
+    /** How long an opened, unpaid payment window keeps its order waiting (paid-in-browser companies). */
+    private static final int WINDOW_HOURS = 1;
+
     private void catchUp(Order order) {
         Payment payment = gateway.lookup(order.pgOrderId);
         if (payment != null && payment.state() == PaymentGateway.State.PENDING
@@ -416,6 +447,13 @@ public class OrderService {
             // The customer authenticated, but our confirm call never arrived. Without it the payment
             // expires ten minutes after authentication. Sending it again with the same key is safe.
             payment = gateway.confirm(order.pgPaymentKey, order.pgOrderId, order.amount);
+        }
+        if (gateway.paidInBrowser() && payment != null && payment.state() == PaymentGateway.State.PENDING
+                && "READY".equals(payment.code())
+                && order.confirmStartedAt.isBefore(Instant.now().minus(WINDOW_HOURS, ChronoUnit.HOURS))) {
+            // The window was opened and never paid, and no card window stays open this long. The order
+            // is closed so the buyer can order the sheet again. Paid after all, it goes to review.
+            payment = Payment.of(PaymentGateway.State.FAILED, "WINDOW_ABANDONED");
         }
         if (payment != null && payment.state() != PaymentGateway.State.UNKNOWN) {
             Payment answer = payment;
@@ -656,15 +694,17 @@ public class OrderService {
     }
 
     // When the order was made, paid and refunded (null where that has not happened), and how it was paid.
-    private static void addDates(Map<String, Object> body, Order order) {
+    private void addDates(Map<String, Object> body, Order order) {
         body.put("created_at", order.createdAt.toString());
         body.put("paid_at", order.paidAt == null ? null : order.paidAt.toString());
         body.put("refunded_at", order.refundedAt == null ? null : order.refundedAt.toString());
-        // "free": nothing to pay, complete when made. "toss": paid through the payment company.
-        // Null while nothing was paid.
+        // "free": nothing to pay, complete when made. Otherwise the payment company in use ("toss",
+        // "portone"). Null while nothing was paid.
+        // shortcut: the company is not stored with the order, so after a change of company an older
+        // order shows the new one. Store it per order before the company changes with paid orders on file.
         // shortcut: which card or wallet was used is not stored; the receipt (receipt_url) shows it.
         // Store the payment company's "method" once a real payment has been seen through.
-        body.put("payment_method", order.paidAt == null ? null : order.amount == 0 ? "free" : "toss");
+        body.put("payment_method", order.paidAt == null ? null : order.amount == 0 ? "free" : gateway.name());
     }
 
     @Transactional(readOnly = true)
