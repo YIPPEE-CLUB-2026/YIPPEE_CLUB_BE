@@ -123,6 +123,28 @@ class SocialLoginApiTest extends ApiTestBase {
     }
 
     @Test
+    void aNewVisitorAgreesOnceWithTheTicketAndIsNotSentBackToTheProvider() throws Exception {
+        profile("kakao", KAKAO_OK);
+        String ticket = read(expectError(signIn("kakao", ""), 409, "AGREEMENTS_REQUIRED"), "$.details.signup_token[0]");
+        int asked = SEEN.size();
+        String finish = q("{'signup_token':'%s','agreements':{'terms':true}}".formatted(ticket));
+
+        // It is no access token, and it opens nothing at another provider's door or beside a code.
+        get("/api/v1/users/me", ticket).andExpect(status().isUnauthorized());
+        expectError(post(SOCIAL + "google", null, finish), 400, "VALIDATION_ERROR");
+        expectError(signIn("kakao", ",'signup_token':'%s'".formatted(ticket)), 400, "VALIDATION_ERROR");
+        assertThat(count("select count(*) from users")).isZero();
+
+        post(SOCIAL + "kakao", null, finish).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.is_new_user").value(true))
+                .andExpect(jsonPath("$.user.email").value("parent@example.com"));
+        assertThat(SEEN).hasSize(asked);
+        // Good once.
+        expectError(post(SOCIAL + "kakao", null, finish), 400, "VALIDATION_ERROR");
+        assertThat(count("select count(*) from users")).isEqualTo(1);
+    }
+
+    @Test
     void aVerifiedEmailJoinsTheAccountThatAlreadyHasIt() throws Exception {
         Session owner = signUp("parent@gmail.com");
         profile("google", "{'sub':'g-1','email':'Parent@gmail.com','email_verified':true}");
